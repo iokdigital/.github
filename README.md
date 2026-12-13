@@ -1,10 +1,11 @@
-# iokdigital/.github
+# flowport-management
 
 Org-wide CI/CD configuration for the `iokdigital` GitHub organisation.
+(GitHub-side name: `iokdigital/.github` — org config repo.)
 
 ## What lives here
 
-This repository centralises shared GitHub Actions workflows and configuration so the rest of the org (7 active repos) doesn't need to maintain its own copies.
+This repository centralises shared GitHub Actions workflows and configuration so the rest of the org doesn't need to maintain its own copies.
 
 ### Workflows
 
@@ -14,9 +15,9 @@ This repository centralises shared GitHub Actions workflows and configuration so
 
 ## Known limitation: private repo scanning
 
-The workflow's default `GITHUB_TOKEN` (a per-run installation token) can read **public** repos cross-org in this setup — including `iokdigital/go-mermaid` (the only public repo).
+The workflow's default `GITHUB_TOKEN` (a per-run installation token) can read **public** repos cross-org in this setup — including `iokdigital/go-mermaid`. (This repo itself is also public; private converter/worker repos are not readable.)
 
-For the **6 private repos** (`alteryx2airflow`, `alteryx2talend`, `flowport-webapp`, `flowport2jira`, `iok.digital`, `talend2airflow`), the workflow needs a Personal Access Token with `repo` scope.
+For the org's **private repos**, the workflow needs a Personal Access Token with `repo` scope.
 
 ### To enable private-repo scanning
 
@@ -27,7 +28,7 @@ For the **6 private repos** (`alteryx2airflow`, `alteryx2talend`, `flowport-weba
    - `gh secret set CROSS_REPO_READ_TOKEN --repo iokdigital/.github`
 3. The workflow automatically uses it (`${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}`)
 
-Without this token, the workflow still runs successfully on Sundays and posts a weekly issue — it just reports "SKIPPED: 404" for the 6 private repos and reports actual findings for the 1 public repo (go-mermaid).
+Without this token, the workflow still runs successfully on Sundays and posts a weekly issue — it just reports "SKIPPED: 404" for private repos it cannot read, and reports actual findings for public ones.
 
 ## Migration safety net
 
