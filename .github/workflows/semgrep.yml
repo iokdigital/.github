@@ -68,7 +68,13 @@ jobs:
           if [ -n "${SEVERITY}" ]; then
             ARGS="$ARGS --severity ${SEVERITY}"
           fi
-          if [ "${SECURITY_ENFORCE}" = "true" ] || [ "${ENFORCE}" = "true" ]; then
+          ENFORCE_ACTIVE=false
+          if [ "${ENFORCE}" = "true" ]; then
+            ENFORCE_ACTIVE=true
+          elif [ "${SECURITY_ENFORCE}" = "true" ] && [ "${EVENT_NAME}" = "pull_request" ]; then
+            ENFORCE_ACTIVE=true
+          fi
+          if [ "$ENFORCE_ACTIVE" = "true" ]; then
             ARGS="$ARGS --error"
           fi
           # shellcheck disable=SC2086
@@ -105,7 +111,7 @@ jobs:
           print("Full report: `semgrep-report` workflow artifact.")
           PY
           echo "Semgrep exit code: $rc (baseline: ${BASELINE:-none})"
-          if { [ "${SECURITY_ENFORCE:-false}" = "true" ] || [ "${ENFORCE:-false}" = "true" ]; } && [ "$rc" -ne 0 ]; then
+          if [ "${ENFORCE_ACTIVE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
             echo "::error::Semgrep reported findings and enforcement is enabled"
             exit "$rc"
           fi

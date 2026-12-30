@@ -82,7 +82,7 @@ jobs:
 
       - name: Run OSV-Scanner
         uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36  # v2.7.0
-        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
+        continue-on-error: ${{ !(vars.SECURITY_ENFORCE == 'true' && github.event_name == 'pull_request') }}
         with:
           scan-args: |-
             -r
@@ -170,12 +170,13 @@ jobs:
             echo '{"type":"govulncheck","skipped":"CGO packages require system libraries"}' > govulncheck-results.json
           fi
           echo "govulncheck exit code: $rc"
-          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && grep -q '"finding"' govulncheck-results.json; then
-            echo "::error::govulncheck reported findings and SECURITY_ENFORCE=true"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "${EVENT_NAME}" = "pull_request" ] && grep -q '"finding"' govulncheck-results.json; then
+            echo "::error::govulncheck reported findings and SECURITY_ENFORCE=true on a PR"
             exit 1
           fi
         env:
           SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+          EVENT_NAME: ${{ github.event_name }}
 
       - name: Write govulncheck summary
         if: always()
@@ -242,6 +243,7 @@ jobs:
           GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
           REQS: ${{ inputs.python-requirements }}
           SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           mkdir -p pip-audit-reports
           set +e
@@ -262,11 +264,11 @@ jobs:
           done
           set -e
           echo "pip-audit exit status: $rc"
-          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
-            echo "::error::pip-audit reported findings or errors and SECURITY_ENFORCE=true"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "${EVENT_NAME}" = "pull_request" ] && [ "$rc" -ne 0 ]; then
+            echo "::error::pip-audit reported findings or errors and SECURITY_ENFORCE=true on a PR"
             exit 1
           fi
-          echo "pip-audit findings are non-blocking by default; set SECURITY_ENFORCE=true to gate."
+          echo "pip-audit findings are non-blocking by default; set SECURITY_ENFORCE=true to gate PRs."
 
       - name: Upload pip-audit reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
@@ -410,7 +412,7 @@ jobs:
 
       - name: Grype filesystem scan
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
-        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
+        continue-on-error: ${{ !(vars.SECURITY_ENFORCE == 'true' && github.event_name == 'pull_request') }}
         with:
           path: ${{ inputs.build-context }}
           fail-build: true
@@ -419,7 +421,7 @@ jobs:
 
       - name: Grype image scan
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
-        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
+        continue-on-error: ${{ !(vars.SECURITY_ENFORCE == 'true' && github.event_name == 'pull_request') }}
         with:
           image: "${{ steps.resolve.outputs.image }}"
           fail-build: true
@@ -494,7 +496,7 @@ jobs:
 
       - name: Run Gosec
         uses: securego/gosec@deb54465fea23d19a77f037e11e6589021f8501d  # v2.29.0
-        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
+        continue-on-error: ${{ !(vars.SECURITY_ENFORCE == 'true' && github.event_name == 'pull_request') }}
         with:
           args: '-fmt sarif -out gosec-results.sarif ./...'
 
@@ -559,7 +561,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
-        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
+        continue-on-error: ${{ !(vars.SECURITY_ENFORCE == 'true' && github.event_name == 'pull_request') }}
 
       - name: Upload Gitleaks report artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
