@@ -184,6 +184,7 @@ jobs:
           [ "$failed" -eq 0 ] && [ "$scanned" -gt 0 ]
 
       - name: Build weekly report
+        if: always()
         run: |
           repos_count=$(find /tmp/manifests -maxdepth 1 -type d -name "iokdigital-*" | wc -l | tr -d ' ')
           scanned_total=0
@@ -258,11 +259,15 @@ jobs:
           if-no-files-found: warn
 
       - name: Create or update weekly issue
-        if: always() && hashFiles('/tmp/weekly-report.md') != ''
+        if: always()
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         with:
           script: |
             const fs = require('fs');
+            if (!fs.existsSync('/tmp/weekly-report.md')) {
+              core.warning('No weekly report produced; skipping issue update');
+              return;
+            }
             const report = fs.readFileSync('/tmp/weekly-report.md', 'utf8');
             const date = new Date().toISOString().split('T')[0];
 
