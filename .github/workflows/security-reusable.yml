@@ -26,6 +26,21 @@ on:
         required: false
         type: string
         default: "Dockerfile"
+      build-context:
+        description: "Docker build context / filesystem scan path"
+        required: false
+        type: string
+        default: "."
+      python-requirements:
+        description: "Space-separated requirements files to audit with pip-audit"
+        required: false
+        type: string
+        default: ""
+      bandit-paths:
+        description: "Space-separated paths to scan with Bandit (skipped on PRs)"
+        required: false
+        type: string
+        default: ""
     secrets:
       GITLEAKS_LICENSE:
         description: "Gitleaks license key for secret scanning"
@@ -193,11 +208,11 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
-  grype-scan:
-    name: Grype Scan
+  python-deps:
+    name: Python Dependency Audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: inputs.image-names != ''
+    if: inputs.python-requirements != ''
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -206,17 +221,191 @@ jobs:
           ref: ${{ github.ref }}
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: '3.13'
+
+      - name: Install pip-audit
+        run: python -m pip install --upgrade pip pip-audit
+
+      - name: Run pip-audit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          REQS: ${{ inputs.python-requirements }}
+          SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+        run: |
+          mkdir -p pip-audit-reports
+          set +e
+          rc=0
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+          for f in $REQS; do
+            if [ ! -f "$f" ]; then
+              echo "::warning::requirements file not found: $f"
+              continue
+            fi
+            out="pip-audit-reports/$(echo "$f" | tr '/' '_').json"
+            echo "=== pip-audit: $f ==="
+            python3 -m pip_audit -r "$f" --format json --progress-spinner off --output "$out"
+            r=$?
+            [ $r -ne 0 ] && rc=1
+          done
+          set -e
+          echo "pip-audit exit status: $rc"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
+            echo "::error::pip-audit reported findings or errors and SECURITY_ENFORCE=true"
+            exit 1
+          fi
+          echo "pip-audit findings are non-blocking by default; set SECURITY_ENFORCE=true to gate."
+
+      - name: Upload pip-audit reports
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: pip-audit-report
+          path: pip-audit-reports
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write pip-audit summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, os
+          print("### pip-audit")
+          files = sorted(glob.glob("pip-audit-reports/*.json"))
+          if not files:
+              print("No reports produced.")
+          for path in files:
+              try:
+                  d = json.load(open(path))
+                  deps = d.get("dependencies", [])
+                  rows = [(dep.get("name"), dep.get("version"), v.get("id"), ",".join(v.get("fix_versions", []) or []))
+                          for dep in deps for v in (dep.get("vulns") or [])]
+                  print(f"- `{os.path.basename(path)}`: {len(rows)} vulnerabilities")
+                  for name, ver, vid, fix in rows[:20]:
+                      print(f"  - {name}=={ver}: {vid} (fix: {fix or 'none'})")
+              except Exception as e:
+                  print(f"- `{path}`: parse error {e}")
+          print("Report: `pip-audit-report` artifact.")
+          PY
+
+  bandit:
+    name: Bandit Python Security Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: inputs.bandit-paths != '' && github.event_name != 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: '3.13'
+
+      - name: Install Bandit
+        run: pip install "bandit[toml]"
+
+      - name: Run Bandit
+        shell: bash
+        env:
+          PATHS: ${{ inputs.bandit-paths }}
+          SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+        run: |
+          set +e
+          # shellcheck disable=SC2086
+          bandit -r $PATHS -f json -o bandit-report.json --severity-level medium --confidence-level medium
+          rc=$?
+          set -e
+          echo "bandit exit status: $rc"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
+            echo "::error::Bandit reported findings and SECURITY_ENFORCE=true"
+            exit 1
+          fi
+          echo "Bandit findings are non-blocking by default; set SECURITY_ENFORCE=true to gate."
+
+      - name: Upload Bandit report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write Bandit summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, os
+          print("### Bandit")
+          path = "bandit-report.json"
+          if not os.path.exists(path):
+              print("No report produced.")
+          else:
+              try:
+                  d = json.load(open(path))
+                  results = d.get("results", [])
+                  sev = collections.Counter(r.get("issue_severity", "?") for r in results)
+                  print(f"Findings: {len(results)} ({', '.join(f'{k}={v}' for k, v in sev.items())})")
+                  for r in results[:20]:
+                      print(f"- {r.get('test_id')} [{r.get('issue_severity')}] {r.get('filename')}:{r.get('line_number')} {r.get('issue_text','')[:80]}")
+              except Exception as e:
+                  print(f"parse error: {e}")
+          print("Report: `bandit-report` artifact.")
+          PY
+
+  grype-scan:
+    name: Grype Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: inputs.image-names != '' && github.event_name != 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Resolve scan image
+        id: resolve
+        shell: bash
+        run: echo "image=${IMAGE_NAMES%%,*}:test" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE_NAMES: ${{ inputs.image-names }}
+
       - name: Build Docker image
-        run: docker build -f ${{ inputs.dockerfiles }} -t ${{ inputs.image-names }}:test .
+        shell: bash
         continue-on-error: true
         env:
           CROSS_REPO_READ_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          DOCKERFILES: ${{ inputs.dockerfiles }}
+          IMAGE: ${{ steps.resolve.outputs.image }}
+          CONTEXT: ${{ inputs.build-context }}
+        run: |
+          DF="${DOCKERFILES%%,*}"
+          if [ -n "${CROSS_REPO_READ_TOKEN:-}" ]; then
+            docker build -f "$DF" --build-arg CROSS_REPO_READ_TOKEN="$CROSS_REPO_READ_TOKEN" -t "$IMAGE" "$CONTEXT"
+          else
+            docker build -f "$DF" -t "$IMAGE" "$CONTEXT"
+          fi
 
       - name: Grype filesystem scan
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
         continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
-          path: ./
+          path: ${{ inputs.build-context }}
           fail-build: true
           output-format: sarif
           output-file: grype-fs-results.sarif
@@ -225,7 +414,7 @@ jobs:
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
         continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
-          image: "${{ inputs.image-names }}:test"
+          image: "${{ steps.resolve.outputs.image }}"
           fail-build: true
           output-format: sarif
           output-file: grype-image-results.sarif
@@ -270,12 +459,8 @@ jobs:
                   continue
               try:
                   d = json.load(open(path))
-                  counts = []
-                  for run in d.get("runs", []):
-                      for res in run.get("results", []):
-                          rule = res.get("ruleId") or "?"
-                          counts.append(rule)
-                  print(f"- {path}: {len(counts)} findings")
+                  n = sum(len(run.get("results", [])) for run in d.get("runs", []))
+                  print(f"- {path}: {n} findings")
               except Exception as e:
                   print(f"- {path}: parse error {e}")
           print("Report: `grype-reports` artifact.")
