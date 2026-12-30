@@ -22,6 +22,16 @@ on:
         description: "Deploy spec variable name (e.g., fabric_version)"
         required: true
         type: string
+      dockerfile:
+        description: "Dockerfile path"
+        required: false
+        type: string
+        default: "Dockerfile.worker"
+      requirements-file:
+        description: "Python requirements file checked by the dependency assertion"
+        required: false
+        type: string
+        default: "worker/requirements.txt"
     secrets:
       DIGITALOCEAN_ACCESS_TOKEN:
         required: false
@@ -63,7 +73,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
           context: .
-          file: ./Dockerfile.worker
+          file: ${{ inputs.dockerfile }}
           platforms: linux/amd64
           push: true
           # Push only the immutable SHA tag first. develop-latest is promoted
@@ -78,19 +88,24 @@ jobs:
           cache-from: type=gha,scope=worker-${{ github.repository }}
           cache-to: type=gha,mode=max,scope=worker-${{ github.repository }}
           build-args: |
-            CROSS_REPO_READ_TOKEN=${{ secrets.CROSS_REPO_READ_TOKEN }}
             VERSION=${{ steps.version.outputs.version }}
+          # Pass the PAT as a BuildKit secret, never a build-arg (build-args
+          # leak into image history / build logs).
+          secrets: |
+            CROSS_REPO_READ_TOKEN=${{ secrets.CROSS_REPO_READ_TOKEN }}
 
       - name: Assert installed worker dependency pins match requirements
+        env:
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
         run: |
           IMAGE="registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-${{ github.sha }}"
-          if [ ! -f worker/requirements.txt ]; then
-            echo "::error::worker/requirements.txt missing; cannot verify image dependencies"
+          if [ ! -f "$REQUIREMENTS_FILE" ]; then
+            echo "::error::$REQUIREMENTS_FILE missing; cannot verify image dependencies"
             exit 1
           fi
           docker pull "$IMAGE" >/dev/null
           for pkg in celery redis kombu; do
-            want=$(grep -E "^${pkg}(\[.*\])?==" worker/requirements.txt | head -1 | sed -E 's/#.*//; s/.*==//' | tr -d '[:space:]')
+            want=$(grep -E "^${pkg}(\[.*\])?==" "$REQUIREMENTS_FILE" | head -1 | sed -E 's/#.*//; s/.*==//' | tr -d '[:space:]')
             if [ -z "$want" ]; then
               echo "::error::$pkg is not pinned with == in worker/requirements.txt"
               exit 1

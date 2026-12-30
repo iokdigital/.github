@@ -122,9 +122,12 @@ jobs:
             VERSION=${{ steps.meta.outputs.version }}
             BUILD_TIME=${{ steps.meta.outputs.build_time }}
             COMMIT_HASH=${{ steps.meta.outputs.short_sha }}
-            CROSS_REPO_READ_TOKEN=${{ secrets.CROSS_REPO_READ_TOKEN }}
             ENABLE_SCHEMA_INTELLIGENCE=true
             RELEASE_NOTES=${{ steps.release_notes.outputs.release_notes }}
+          # PAT is mounted as a BuildKit secret instead of a build-arg so it
+          # never appears in image history or build logs.
+          secrets: |
+            CROSS_REPO_READ_TOKEN=${{ secrets.CROSS_REPO_READ_TOKEN }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.title=${{ inputs.title }}

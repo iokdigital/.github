@@ -6,6 +6,10 @@ name: Build and Test
 
 on:
   workflow_call:
+    secrets:
+      CROSS_REPO_READ_TOKEN:
+        description: "PAT for private iokdigital Go module fetches"
+        required: false
 
 jobs:
   test:
