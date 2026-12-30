@@ -15,6 +15,16 @@ on:
         required: false
         type: string
         default: "p/default p/golang p/docker p/owasp-top-ten"
+      severity:
+        description: "Optional minimum severity (e.g. ERROR). Empty = all severities."
+        required: false
+        type: string
+        default: ""
+      enforce:
+        description: "Fail the job on findings regardless of the SECURITY_ENFORCE variable"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +65,10 @@ jobs:
               ARGS="$ARGS --baseline-commit=$BASE"
             fi
           fi
-          if [ "${SECURITY_ENFORCE}" = "true" ]; then
+          if [ -n "${SEVERITY}" ]; then
+            ARGS="$ARGS --severity ${SEVERITY}"
+          fi
+          if [ "${SECURITY_ENFORCE}" = "true" ] || [ "${ENFORCE}" = "true" ]; then
             ARGS="$ARGS --error"
           fi
           # shellcheck disable=SC2086
@@ -92,13 +105,15 @@ jobs:
           print("Full report: `semgrep-report` workflow artifact.")
           PY
           echo "Semgrep exit code: $rc (baseline: ${BASELINE:-none})"
-          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
-            echo "::error::Semgrep reported findings and SECURITY_ENFORCE=true"
+          if { [ "${SECURITY_ENFORCE:-false}" = "true" ] || [ "${ENFORCE:-false}" = "true" ]; } && [ "$rc" -ne 0 ]; then
+            echo "::error::Semgrep reported findings and enforcement is enabled"
             exit "$rc"
           fi
           echo "Findings are non-blocking by default. Set the repository or org variable SECURITY_ENFORCE=true to gate merges."
         env:
           SEMGREP_RULES: ${{ inputs.rules }}
+          SEVERITY: ${{ inputs.severity }}
+          ENFORCE: ${{ inputs.enforce }}
           SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
