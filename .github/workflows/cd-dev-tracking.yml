@@ -88,7 +88,7 @@ jobs:
           fi
           docker pull "$IMAGE" >/dev/null
           for pkg in celery redis kombu; do
-            want=$(grep -E "^${pkg}(\[.*\])?==" worker/requirements.txt | head -1 | sed -E 's/.*==//')
+            want=$(grep -E "^${pkg}(\[.*\])?==" worker/requirements.txt | head -1 | sed -E 's/#.*//; s/.*==//' | tr -d '[:space:]')
             if [ -z "$want" ]; then
               echo "::error::$pkg is not pinned with == in worker/requirements.txt"
               exit 1
