@@ -254,7 +254,9 @@ jobs:
           name: weekly-report
           path: |
             /tmp/weekly-report.md
-            /tmp/results
+            /tmp/results/go/*.json
+            /tmp/results/python/*.json
+            /tmp/results/node/*.json
           retention-days: 90
           if-no-files-found: warn
 
