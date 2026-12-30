@@ -67,13 +67,33 @@ jobs:
           tags: |
             registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-latest
             registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-${{ github.sha }}
-          # No cache: the `type=gha` cache served stale pip layers (celery
-          # 5.6.3 while requirements.txt pinned 5.7.0), deploying wrong images.
-          # Deterministic no-cache builds are preferred for correctness.
-          # (Re-applies 587981f, reverted by d69cdfa.)
+          # Cache scope is per caller repo (github.repository in a reusable
+          # workflow is the caller) so one repo's layers never leak into
+          # another's build. The stale-pip incident (celery 5.6.3 vs pinned
+          # 5.7.0) is caught by the dependency assertion below.
+          cache-from: type=gha,scope=worker-${{ github.repository }}
+          cache-to: type=gha,mode=max,scope=worker-${{ github.repository }}
           build-args: |
             CROSS_REPO_READ_TOKEN=${{ secrets.CROSS_REPO_READ_TOKEN }}
             VERSION=${{ steps.version.outputs.version }}
+
+      - name: Assert installed worker dependency pins match requirements
+        run: |
+          IMAGE="registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-${{ github.sha }}"
+          docker pull "$IMAGE" >/dev/null
+          for pkg in celery redis kombu; do
+            want=$(grep -E "^${pkg}(\[.*\])?==" worker/requirements.txt | head -1 | sed -E 's/.*==//')
+            if [ -z "$want" ]; then
+              echo "No pinned version for $pkg in worker/requirements.txt; skipping"
+              continue
+            fi
+            got=$(docker run --rm --entrypoint python "$IMAGE" -c "import importlib.metadata as m; print(m.version('$pkg'))")
+            echo "$pkg requirement=$want installed=$got"
+            if [ "$want" != "$got" ]; then
+              echo "::error::$pkg version mismatch: requirements=$want image=$got (stale cache?)"
+              exit 1
+            fi
+          done
 
       - name: Trigger dev deploy (worker-only)
         env:
