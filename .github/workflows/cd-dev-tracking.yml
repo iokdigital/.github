@@ -6,8 +6,10 @@ name: CD - Dev Tracking
 #     image_name: alteryx2fabric-worker
 #     version_var: fabric_version
 #   secrets: inherit
-# Publishes develop images for dev.flowport.co.uk tracking and triggers a
-# worker-only dev deploy. Prod is untouched (prod consumes v* releases).
+# Publishes develop images for dev.flowport.co.uk tracking. Prod is untouched
+# (prod consumes v* releases). Dev deploys are batched by flowport-webapp's
+# deploy-dev-workers-batch.yml scheduled reconciler (one workers_only deploy
+# covering all changed workers), not per push.
 
 on:
   workflow_call:
@@ -106,12 +108,3 @@ jobs:
           docker buildx imagetools create \
             -t registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-latest \
             registry.digitalocean.com/flowport-registry/${{ inputs.image_name }}:develop-${{ github.sha }}
-
-      - name: Trigger dev deploy (worker-only)
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.CROSS_REPO_READ_TOKEN }}
-        run: |
-          gh workflow run cd-dev.yml \
-            --repo iokdigital/flowport-webapp \
-            -f workers_only=true \
-            -f ${{ inputs.version_var }}=develop-${{ github.sha }}
