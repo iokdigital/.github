@@ -23,10 +23,50 @@ jobs:
           ref: ${{ github.ref }}
 
       - name: Run Semgrep
-        run: semgrep ci --sarif --output=semgrep-results.sarif || true
+        id: semgrep
+        shell: bash
+        run: |
+          set +e
+          semgrep ci --sarif --output=semgrep-results.sarif
+          rc=$?
+          set -e
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, os
+          path = "semgrep-results.sarif"
+          print("## Semgrep SAST")
+          print()
+          if not os.path.exists(path):
+              print("No SARIF file produced.")
+          else:
+              data = json.load(open(path))
+              counts = collections.Counter()
+              total = 0
+              for run in data.get("runs", []):
+                  rules = {}
+                  for comp in [run.get("tool", {}).get("driver", {})] + run.get("tool", {}).get("extensions", []):
+                      for r in comp.get("rules", []):
+                          rules[r.get("id")] = r
+                  for res in run.get("results", []):
+                      total += 1
+                      rid = (res.get("ruleId") or "").split(".")[-1]
+                      rule = rules.get(res.get("ruleId"), {})
+                      sev = rule.get("defaultConfiguration", {}).get("level", "unknown")
+                      counts[sev] += 1
+              print("Findings: " + str(total) + " (" + ", ".join(f"{k}: {v}" for k, v in counts.most_common()) + ")")
+          print()
+          print("Full report: `semgrep-report` workflow artifact.")
+          PY
+          echo "Semgrep exit code: $rc"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
+            echo "::error::Semgrep reported findings and SECURITY_ENFORCE=true"
+            exit "$rc"
+          fi
+          echo "Findings are non-blocking by default. Set the repository or org variable SECURITY_ENFORCE=true to gate merges."
         env:
           SEMGREP_RULES: p/default p/golang p/docker p/owasp-top-ten
-        continue-on-error: true
+          SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
 
       - name: Upload Semgrep results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4

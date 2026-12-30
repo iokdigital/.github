@@ -57,11 +57,12 @@ jobs:
         uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36  # v2.7.0
         continue-on-error: true
         with:
+          # osv-scanner v2: --sbom-sources was removed and --output is
+          # deprecated in favour of --output-file.
           scan-args: |-
             -r
-            --sbom-sources=gosum
             --format=sarif
-            --output=osv-results.sarif
+            --output-file=osv-results.sarif
             ./
 
       - name: Upload OSV-Scanner results
@@ -71,6 +72,15 @@ jobs:
         with:
           sarif_file: osv-results.sarif
           category: 'osv-dependency-scan'
+
+      - name: Upload OSV-Scanner report artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: osv-scanner-report
+          path: osv-results.sarif
+          retention-days: 30
+          if-no-files-found: ignore
 
   govulncheck:
     name: Go Vulnerability Check
@@ -208,4 +218,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
         continue-on-error: true
+
+      - name: Upload Gitleaks report artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: gitleaks-report
+          path: results.sarif
+          retention-days: 30
+          if-no-files-found: ignore

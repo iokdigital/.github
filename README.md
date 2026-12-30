@@ -1,36 +1,38 @@
 # iokdigital/.github
 
-Org-wide CI/CD configuration for the `iokdigital` GitHub organisation.
+Org-wide CI/CD and security configuration for the `iokdigital` GitHub organisation.
 
 ## What lives here
 
-This repository centralises shared GitHub Actions workflows and configuration so the rest of the org (7 active repos) doesn't need to maintain its own copies.
+Shared GitHub Actions workflows and configuration used by the organisation's
+repositories.
 
-### Workflows
+### Security workflows
 
 | Workflow | Schedule | Purpose |
 |---|---|---|
-| `org-security-scan.yml` | Sundays 9 AM UTC | Cross-repo security scan that fetches dependency manifests and runs OSV-Scanner / pip-audit / npm audit. Posts aggregate results to a single weekly GitHub issue. |
+| `org-security-scan.yml` | Sundays 9 AM UTC | Fetches dependency manifests from all active repos and runs OSV-Scanner (Go), pip-audit (Python) and npm audit (Node). Updates a single weekly GitHub issue. Fails if repos cannot be read or nothing is scanned. |
+| `security-reusable.yml` | Called per repo | OSV-Scanner, govulncheck, Grype, gosec and Gitleaks. Uploads SARIF where GitHub Code Security is available and always keeps report artifacts. |
+| `semgrep.yml` | Called per repo | Semgrep SAST. Writes a summary to the job summary and uploads a report artifact. Non-blocking by default; set the `SECURITY_ENFORCE` variable to `true` to gate merges. |
+| `github-jira-sync.yml` | Called per repo | Creates Jira issues from GitHub issues/PRs. |
+| `build*.yml`, `cd-*.yml`, `cleanup-ghcr.yml`, `coverage.yml`, `publish-bdd.yml` | Called per repo | Shared build, deploy and housekeeping automation. |
 
-## Known limitation: private repo scanning
+## Private repo scanning
 
-The workflow's default `GITHUB_TOKEN` (a per-run installation token) can read **public** repos cross-org in this setup — including `iokdigital/go-mermaid` (the only public repo).
+The default `GITHUB_TOKEN` can only read public repositories cross-repo. The
+weekly org scan and private-repo scans need a token that can read the org's
+repositories:
 
-For the **6 private repos** (`alteryx2airflow`, `alteryx2talend`, `flowport-webapp`, `flowport2jira`, `iok.digital`, `talend2airflow`), the workflow needs a Personal Access Token with `repo` scope.
+- Store it as the secret `CROSS_REPO_READ_TOKEN` in this repository
+  (a fine-grained PAT with read-only Contents access to the `iokdigital` org,
+  or a GitHub App installation token).
+- `org-security-scan.yml` uses it via `${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}`.
 
-### To enable private-repo scanning
+If the token is missing, expired or lacks access, the scan now fails loudly
+(red run) instead of posting an empty "all clear" issue.
 
-1. Create a PAT at https://github.com/settings/tokens/new with these scopes:
-   - `repo` (full control of private repositories)
-   - `read:org` (read org membership)
-2. Add it as a secret in this repo:
-   - `gh secret set CROSS_REPO_READ_TOKEN --repo iokdigital/.github`
-3. The workflow automatically uses it (`${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}`)
+## Conventions
 
-Without this token, the workflow still runs successfully on Sundays and posts a weekly issue — it just reports "SKIPPED: 404" for the 6 private repos and reports actual findings for the 1 public repo (go-mermaid).
-
-## Migration safety net
-
-The per-repo `security.yml` cron jobs (in alteryx2airflow, alteryx2talend, flowport2jira, talend2airflow, flowport-webapp) are kept active as a safety net. Once this central workflow has been running reliably with the PAT for ~4 weeks, those per-repo crons can be removed in a follow-up PR.
-
-Refs: docs/DEPENDABOT_ALERT_RISK_REPORT_2026-08-24.md
+- Call reusable workflows by full commit SHA, never `@main`.
+- Pin third-party actions to a full commit SHA.
+- The `main` branch is protected; changes go through a pull request.
