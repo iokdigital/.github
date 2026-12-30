@@ -405,7 +405,7 @@ jobs:
         run: |
           DF="${DOCKERFILES%%,*}"
           if [ -n "${CROSS_REPO_READ_TOKEN:-}" ]; then
-            docker build -f "$DF" --build-arg CROSS_REPO_READ_TOKEN="$CROSS_REPO_READ_TOKEN" -t "$IMAGE" "$CONTEXT"
+            docker build -f "$DF" --secret id=CROSS_REPO_READ_TOKEN,env=CROSS_REPO_READ_TOKEN -t "$IMAGE" "$CONTEXT"
           else
             docker build -f "$DF" -t "$IMAGE" "$CONTEXT"
           fi
