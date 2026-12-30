@@ -4,14 +4,11 @@ name: Weekly Org-Wide Security Scan
 #
 # Uses the GitHub Contents API to download dependency manifests (package.json,
 # requirements.txt, go.mod) instead of full git clones. The default GITHUB_TOKEN
-# can read other org repos via the API but cannot git clone them.
+# can only read public repos cross-repo; private repos need
+# CROSS_REPO_READ_TOKEN (stored as a secret in this repository).
 #
-# Replaces 5 per-repo security.yml weekly cron jobs:
-# - alteryx2airflow: main
-# - alteryx2talend: develop
-# - flowport-webapp: develop
-# - flowport2jira: develop
-# - talend2airflow: main
+# Fails loudly (red run) if any repo returns 401/403 or if no ecosystem
+# actually scanned anything, so a broken token/scanner cannot look green.
 
 on:
   schedule:
@@ -44,6 +41,7 @@ jobs:
           # Uses CROSS_REPO_READ_TOKEN (PAT with cross-repo read) if set,
           # otherwise falls back to default GITHUB_TOKEN (only works for public repos)
           GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}
+          MANIFEST_DIR: /tmp/manifests
         run: |
           mkdir -p /tmp/manifests
           python3 "$GITHUB_WORKSPACE/.github/scripts/fetch-manifests.py"
@@ -99,6 +97,7 @@ jobs:
           done
           echo ""
           echo "=== Total Go repos scanned: $scanned ==="
+          echo "$scanned" > /tmp/results/go/.scanned_count
         continue-on-error: true
 
       - name: Scan Python requirements with pip-audit
@@ -119,6 +118,7 @@ jobs:
           done
           echo ""
           echo "=== Total Python repos scanned: $scanned ==="
+          echo "$scanned" > /tmp/results/python/.scanned_count
         continue-on-error: true
 
       - name: Scan Node packages with npm audit
@@ -144,10 +144,21 @@ jobs:
           done
           echo ""
           echo "=== Total Node repos scanned: $scanned ==="
+          echo "$scanned" > /tmp/results/node/.scanned_count
         continue-on-error: true
 
       - name: Build weekly report
         run: |
+          repos_count=$(find /tmp/manifests -maxdepth 1 -type d -name "iokdigital-*" | wc -l | tr -d ' ')
+          scanned_total=0
+          for eco in go python node; do
+            c=$(cat "/tmp/results/$eco/.scanned_count" 2>/dev/null || echo 0)
+            scanned_total=$((scanned_total + c))
+          done
+          if [ "$scanned_total" -eq 0 ]; then
+            echo "::error::No ecosystem scans ran (0 repos scanned). Check CROSS_REPO_READ_TOKEN and the scanner steps above."
+            exit 1
+          fi
           {
             echo "# Weekly iokdigital Security Scan"
             echo ""
@@ -159,15 +170,16 @@ jobs:
             echo "> **Dedup key:** weekly-org-security-scan (open issue updated in place)"
             echo ""
             echo "**Generated**: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            echo "**Repos scanned**: 7"
+            echo "**Repos scanned**: $repos_count"
             echo ""
             echo "## Summary"
             echo ""
-            echo "| Ecosystem | Files scanned | Notes |"
+            echo "| Ecosystem | Repos scanned | Result files |"
             echo "|---|---|---|"
             for eco in go python node; do
               count=$(find /tmp/results/$eco -type f -size +0 2>/dev/null | wc -l | tr -d ' ')
-              echo "| $eco | $count | $(find /tmp/manifests -maxdepth 1 -type d -name "iokdigital-*" | wc -l | tr -d ' ') repos |"
+              ecount=$(cat "/tmp/results/$eco/.scanned_count" 2>/dev/null || echo 0)
+              echo "| $eco | $ecount | $count |"
             done
             echo ""
             echo "## Detailed results"
