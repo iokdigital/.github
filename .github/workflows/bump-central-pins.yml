@@ -1,0 +1,43 @@
+name: Bump consumer workflow pins
+
+# When the central .github main branch moves, rewrite every consumer repo's
+# `uses: iokdigital/.github/.github/...@<sha>` pins to the new SHA and open
+# (or update) one PR per repo on chore/ci-bump-central-pins.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/scripts/**'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Central SHA to pin to (defaults to the dispatched ref SHA)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-central-pins
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Open pin-bump PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Bump pins across active repos
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          CENTRAL_SHA: ${{ inputs.sha || github.sha }}
+        run: python3 .github/scripts/bump-central-pins.py

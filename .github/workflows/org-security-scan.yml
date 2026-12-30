@@ -1,14 +1,16 @@
 name: Weekly Org-Wide Security Scan
 
-# Centralized weekly security scan for all iokdigital/* repositories.
+# Centralized weekly security scan for all active iokdigital/* repositories.
 #
-# Uses the GitHub Contents API to download dependency manifests (package.json,
-# requirements.txt, go.mod) instead of full git clones. The default GITHUB_TOKEN
-# can only read public repos cross-repo; private repos need
-# CROSS_REPO_READ_TOKEN (stored as a secret in this repository).
+# Discovers active (non-archived) repos dynamically through the GitHub API,
+# downloads manifest files preserving their relative paths, then runs:
+#   go     -> OSV-Scanner
+#   python -> pip-audit (per requirements*.txt)
+#   node   -> npm audit (per package.json + package-lock.json pair)
+# Results are summarised into a single weekly issue.
 #
-# Fails loudly (red run) if any repo returns 401/403 or if no ecosystem
-# actually scanned anything, so a broken token/scanner cannot look green.
+# Fails loudly if repos cannot be read (401/403), no manifests are fetched,
+# or any individual manifest scan fails.
 
 on:
   schedule:
@@ -30,19 +32,19 @@ jobs:
     name: Weekly Security Scan
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout summarization scripts (before fetch so they exist)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - name: Checkout summarization scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Fetch dependency manifests via Git Trees API
         env:
-          # Uses CROSS_REPO_READ_TOKEN (PAT with cross-repo read) if set,
-          # otherwise falls back to default GITHUB_TOKEN (only works for public repos)
           GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}
           MANIFEST_DIR: /tmp/manifests
         run: |
+          rm -rf /tmp/manifests
           mkdir -p /tmp/manifests
           python3 "$GITHUB_WORKSPACE/.github/scripts/fetch-manifests.py"
           echo ''
@@ -61,16 +63,13 @@ jobs:
       - name: Install pip-audit
         run: |
           python -m pip install --user pip-audit
-          export PATH="$HOME/.local/bin:$PATH"
-          pip-audit --version
+          python3 -m pip_audit --version
 
       - name: Install OSV-Scanner
         run: |
           mkdir -p ./bin
-          # Release-asset CDN flaked with HTTP 504 on 2026-11-08 (run failed,
-          # self-healed the next week). Retry transient errors (default set
-          # covers 5xx/429/timeouts; no --retry-all-errors, which would also
-          # retry 404/401 pointlessly).
+          # Release-asset CDN flaked with HTTP 504 on 2026-11-08. Retry transient
+          # errors (default set covers 5xx/429/timeouts).
           curl -fsSL --retry 3 --retry-delay 5 https://github.com/google/osv-scanner/releases/download/v2.5.1/osv-scanner_linux_amd64 -o ./bin/osv-scanner
           chmod +x ./bin/osv-scanner
           ./bin/osv-scanner --version
@@ -79,86 +78,121 @@ jobs:
         run: |
           mkdir -p /tmp/results/go
           scanned=0
+          failed=0
+          candidates=0
           for repo_dir in /tmp/manifests/iokdigital-*; do
-            [ -f "${repo_dir}/go.mod" ] || continue
+            [ -d "$repo_dir" ] || continue
+            find "$repo_dir" -type f -name go.mod -print -quit | grep -q . || continue
+            candidates=$((candidates + 1))
             repo=$(basename "$repo_dir")
+            out="/tmp/results/go/${repo}_osv.json"
+            err="/tmp/results/go/${repo}_stderr.txt"
+            echo "=== OSV: $repo ==="
             if [ ! -x ./bin/osv-scanner ]; then
-              echo "=== ${repo}: SKIPPED (osv-scanner not installed) ==="
+              echo "  SKIPPED (osv-scanner not installed)"
+              failed=$((failed + 1))
               continue
             fi
-            echo "=== OSV: $repo ==="
-            if ./bin/osv-scanner -r "${repo_dir}" --format json \
-                > "/tmp/results/go/${repo}_osv.json" 2> "/tmp/results/go/${repo}_stderr.txt"; then
-              python3 "${GITHUB_WORKSPACE}/.github/scripts/summarize-osv.py" "/tmp/results/go/${repo}_osv.json" || true
+            ./bin/osv-scanner -r "$repo_dir" --format json > "$out" 2> "$err"
+            # OSV exits non-zero when vulnerabilities are found; accept any exit
+            # code as long as valid JSON was produced.
+            if [ -s "$out" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,(dict,list))' "$out" 2>/dev/null; then
+              python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-osv.py" "$out" || true
               scanned=$((scanned + 1))
             else
-              echo "  (scan failed - see ${repo}_stderr.txt)"
+              echo "  scan FAILED - see $(basename "$err")"
+              failed=$((failed + 1))
             fi
           done
           echo ""
-          echo "=== Total Go repos scanned: $scanned ==="
+          echo "=== Go: candidates=$candidates scanned=$scanned failed=$failed ==="
           echo "$scanned" > /tmp/results/go/.scanned_count
-        continue-on-error: true
+          echo "$failed" > /tmp/results/go/.failed_count
+          [ "$failed" -eq 0 ] && [ "$scanned" -gt 0 ]
 
       - name: Scan Python requirements with pip-audit
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p /tmp/results/python
+          # Let pip resolve private git dependencies (flowport-common etc.)
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           scanned=0
-          for repo_dir in /tmp/manifests/iokdigital-*; do
-            [ -f "${repo_dir}/requirements.txt" ] || continue
-            repo=$(basename "$repo_dir")
-            echo "=== pip-audit: $repo ==="
-            if (cd "$repo_dir" && python3 -m pip_audit -r requirements.txt --disable-pip --strict 2>&1) \
-                > "/tmp/results/python/${repo}_stdout.txt"; then
+          failed=0
+          candidates=0
+          while IFS= read -r -d '' reqfile; do
+            repo=$(printf '%s\n' "$reqfile" | cut -d/ -f4)
+            rel=${reqfile#"/tmp/manifests/$repo/"}
+            san=${rel//\//__}
+            out="/tmp/results/python/${repo}__${san}_pip.json"
+            err="/tmp/results/python/${repo}__${san}_stderr.txt"
+            candidates=$((candidates + 1))
+            echo "=== pip-audit: $repo ($rel) ==="
+            dir=$(dirname "$reqfile")
+            base=$(basename "$reqfile")
+            (cd "$dir" && python3 -m pip_audit -r "$base" --format json --progress-spinner off) > "$out" 2> "$err"
+            # pip-audit exits non-zero when vulnerabilities are found; accept any
+            # exit code as long as valid JSON was produced.
+            if [ -s "$out" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and "dependencies" in d' "$out" 2>/dev/null; then
+              python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-pip-audit.py" "$out" || true
               scanned=$((scanned + 1))
-              echo "  OK"
             else
-              echo "  (vulnerabilities found or audit failed - see ${repo}_stdout.txt)"
+              echo "  scan FAILED - see $(basename "$err")"
+              head -5 "$err" || true
+              failed=$((failed + 1))
             fi
-          done
+          done < <(find /tmp/manifests -type f -name 'requirements*.txt' -print0)
           echo ""
-          echo "=== Total Python repos scanned: $scanned ==="
+          echo "=== Python: candidates=$candidates scanned=$scanned failed=$failed ==="
           echo "$scanned" > /tmp/results/python/.scanned_count
-        continue-on-error: true
+          echo "$failed" > /tmp/results/python/.failed_count
+          [ "$failed" -eq 0 ] && [ "$scanned" -gt 0 ]
 
       - name: Scan Node packages with npm audit
         run: |
           mkdir -p /tmp/results/node
           scanned=0
-          for repo_dir in /tmp/manifests/iokdigital-*; do
-            [ -f "${repo_dir}/package.json" ] || continue
-            [ -f "${repo_dir}/package-lock.json" ] || continue
-            repo=$(basename "$repo_dir")
-            echo "=== npm audit: $repo ==="
-            cd "$repo_dir"
-            if [ ! -d node_modules ]; then
-              echo "  (running npm install...)"
-              npm install --silent --no-audit --no-fund --ignore-scripts 2>&1 | tail -2 || echo "  (npm install failed - may have vulns anyway)"
-            fi
-            if npm audit --json 2>/dev/null > "/tmp/results/node/${repo}_audit.json"; then
-              python3 "${GITHUB_WORKSPACE}/.github/scripts/summarize-npm-audit.py" "/tmp/results/node/${repo}_audit.json" || true
+          failed=0
+          candidates=0
+          while IFS= read -r -d '' pkgfile; do
+            dir=$(dirname "$pkgfile")
+            [ -f "$dir/package-lock.json" ] || continue
+            repo=$(printf '%s\n' "$dir" | cut -d/ -f4)
+            rel=${dir#"/tmp/manifests/$repo"}
+            rel=${rel#/}
+            [ -n "$rel" ] || rel="."
+            san=${rel//\//__}
+            out="/tmp/results/node/${repo}__${san}_audit.json"
+            err="/tmp/results/node/${repo}__${san}_stderr.txt"
+            candidates=$((candidates + 1))
+            echo "=== npm audit: $repo ($rel) ==="
+            (cd "$dir" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 || true)
+            (cd "$dir" && npm audit --json) > "$out" 2> "$err"
+            if [ -s "$out" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and ("metadata" in d or "vulnerabilities" in d)' "$out" 2>/dev/null; then
+              python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-npm-audit.py" "$out" || true
               scanned=$((scanned + 1))
             else
-              echo "  (npm audit failed)"
+              echo "  scan FAILED - see $(basename "$err")"
+              head -5 "$err" || true
+              failed=$((failed + 1))
             fi
-          done
+          done < <(find /tmp/manifests -type f -name 'package.json' -print0)
           echo ""
-          echo "=== Total Node repos scanned: $scanned ==="
+          echo "=== Node: candidates=$candidates scanned=$scanned failed=$failed ==="
           echo "$scanned" > /tmp/results/node/.scanned_count
-        continue-on-error: true
+          echo "$failed" > /tmp/results/node/.failed_count
+          [ "$failed" -eq 0 ] && [ "$scanned" -gt 0 ]
 
       - name: Build weekly report
         run: |
           repos_count=$(find /tmp/manifests -maxdepth 1 -type d -name "iokdigital-*" | wc -l | tr -d ' ')
           scanned_total=0
+          failed_total=0
           for eco in go python node; do
-            c=$(cat "/tmp/results/$eco/.scanned_count" 2>/dev/null || echo 0)
-            scanned_total=$((scanned_total + c))
+            scanned_total=$((scanned_total + $(cat "/tmp/results/$eco/.scanned_count" 2>/dev/null || echo 0)))
+            failed_total=$((failed_total + $(cat "/tmp/results/$eco/.failed_count" 2>/dev/null || echo 0)))
           done
-          if [ "$scanned_total" -eq 0 ]; then
-            echo "::error::No ecosystem scans ran (0 repos scanned). Check CROSS_REPO_READ_TOKEN and the scanner steps above."
-            exit 1
-          fi
+          echo "$failed_total" > /tmp/results/.failed_total
           {
             echo "# Weekly iokdigital Security Scan"
             echo ""
@@ -170,16 +204,17 @@ jobs:
             echo "> **Dedup key:** weekly-org-security-scan (open issue updated in place)"
             echo ""
             echo "**Generated**: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            echo "**Repos scanned**: $repos_count"
+            echo "**Repos with manifests**: $repos_count"
+            echo "**Scanned**: $scanned_total · **Failed**: $failed_total"
             echo ""
             echo "## Summary"
             echo ""
-            echo "| Ecosystem | Repos scanned | Result files |"
+            echo "| Ecosystem | Scanned | Failed |"
             echo "|---|---|---|"
             for eco in go python node; do
-              count=$(find /tmp/results/$eco -type f -size +0 2>/dev/null | wc -l | tr -d ' ')
               ecount=$(cat "/tmp/results/$eco/.scanned_count" 2>/dev/null || echo 0)
-              echo "| $eco | $ecount | $count |"
+              fcount=$(cat "/tmp/results/$eco/.failed_count" 2>/dev/null || echo 0)
+              echo "| $eco | $ecount | $fcount |"
             done
             echo ""
             echo "## Detailed results"
@@ -187,22 +222,21 @@ jobs:
             for eco in go python node; do
               echo "### $eco"
               echo ""
-              if [ -d /tmp/results/$eco ] && [ "$(ls -A /tmp/results/$eco 2>/dev/null)" ]; then
-                for f in /tmp/results/$eco/*; do
-                  [ -f "$f" ] || continue
-                  echo "--- $(basename $f) ---"
-                  if [[ "$f" == *.json ]]; then
-                    python3 "${GITHUB_WORKSPACE}/.github/scripts/summarize-osv.py" "$f" 2>/dev/null || head -30 "$f"
-                  else
-                    head -30 "$f"
-                  fi
-                  echo ""
-                done
-              else
-                echo "(no results)"
-              fi
+              found=0
+              for f in /tmp/results/$eco/*.json; do
+                [ -f "$f" ] || continue
+                found=1
+                echo "--- $(basename "$f") ---"
+                case "$f" in
+                  *_osv.json) python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-osv.py" "$f" 2>/dev/null || head -20 "$f" ;;
+                  *_audit.json) python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-npm-audit.py" "$f" 2>/dev/null || head -20 "$f" ;;
+                  *_pip.json) python3 "$GITHUB_WORKSPACE/.github/scripts/summarize-pip-audit.py" "$f" 2>/dev/null || head -20 "$f" ;;
+                  *) head -20 "$f" ;;
+                esac
+                echo ""
+              done
+              [ "$found" = "1" ] || echo "(no results)"
             done
-            echo ""
             echo "## Artifacts"
             echo ""
             echo "Raw scanner outputs uploaded as workflow artifacts (retention 90 days)."
@@ -217,11 +251,14 @@ jobs:
         if: always()
         with:
           name: weekly-report
-          path: /tmp/weekly-report.md
+          path: |
+            /tmp/weekly-report.md
+            /tmp/results
           retention-days: 90
           if-no-files-found: warn
 
       - name: Create or update weekly issue
+        if: always() && hashFiles('/tmp/weekly-report.md') != ''
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         with:
           script: |
@@ -257,3 +294,12 @@ jobs:
                 labels: ['weekly-org-security-scan', 'security', 'ci-filed']
               });
             }
+
+      - name: Fail if any scanner failed
+        if: always()
+        run: |
+          failed=$(cat /tmp/results/.failed_total 2>/dev/null || echo 0)
+          if [ "${failed:-0}" -gt 0 ]; then
+            echo "::error::${failed} scanner run(s) failed; see weekly report and logs."
+            exit 1
+          fi

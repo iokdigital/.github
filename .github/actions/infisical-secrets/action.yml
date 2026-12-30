@@ -23,50 +23,60 @@ runs:
     - name: Get Access Token
       id: auth
       shell: bash
+      env:
+        INFISICAL_CLIENT_ID: ${{ inputs.client-id }}
+        INFISICAL_CLIENT_SECRET: ${{ inputs.client-secret }}
       run: |
-        TOKEN_RESPONSE=$(curl -s -X POST "https://us.infisical.com/api/v1/auth/universal-auth/login" \
+        set -euo pipefail
+        payload=$(jq -n --arg id "$INFISICAL_CLIENT_ID" --arg secret "$INFISICAL_CLIENT_SECRET" \
+          '{clientId: $id, clientSecret: $secret}')
+        response=$(curl -fsS -X POST "https://us.infisical.com/api/v1/auth/universal-auth/login" \
           -H "Content-Type: application/json" \
-          -d "{\"clientId\": \"${{ inputs.client-id }}\", \"clientSecret\": \"${{ inputs.client-secret }}\"}")
-
-        ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -r '.accessToken')
-        if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
-          echo "Error: Failed to authenticate with Infisical"
+          --data-binary "$payload")
+        ACCESS_TOKEN=$(printf '%s' "$response" | jq -r '.accessToken // empty')
+        if [ -z "$ACCESS_TOKEN" ]; then
+          echo "::error::Failed to authenticate with Infisical"
           exit 1
         fi
         echo "::add-mask::$ACCESS_TOKEN"
-          echo "::add-mask::$ACCESS_TOKEN"
-        echo "access_token=$ACCESS_TOKEN" >> $GITHUB_OUTPUT
+        echo "access_token=$ACCESS_TOKEN" >> "$GITHUB_OUTPUT"
 
     - name: Fetch Secrets
       shell: bash
       env:
-        ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        INFISICAL_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         SECRET_KEYS: ${{ inputs.secret-keys }}
         ENVIRONMENT: ${{ inputs.environment }}
         PROJECT_ID: ${{ inputs.project-id }}
       run: |
+        set -euo pipefail
         IFS=',' read -ra KEYS <<< "$SECRET_KEYS"
-        for key in "${KEYS[@]}"; do
-          key=$(echo "$key" | tr -d ' ')
+        failed=0
+        for raw_key in "${KEYS[@]}"; do
+          key=$(echo "$raw_key" | xargs)
+          [ -n "$key" ] || continue
           echo "Fetching: $key"
-          # Path-style single-secret fetch: the list endpoint ignores the
-          # ?secretKeys= query param (returns the full list, so .secrets[0]
-          # is always the alphabetically-first secret — that bug shipped
-          # Confluence-token values into S3_* and failed the Jira sync with
-          # Jira 400). Path fetch returns the exact secret.
-          VALUE=$(curl -s "https://us.infisical.com/api/v4/secrets/$key?projectId=$PROJECT_ID&environment=$ENVIRONMENT&secretPath=/" \
-            -H "Authorization: Bearer $ACCESS_TOKEN" | jq -r '.secret.secretValue')
-
+          response=$(curl -fsS "https://us.infisical.com/api/v4/secrets/${key}?projectId=${PROJECT_ID}&environment=${ENVIRONMENT}&secretPath=/" \
+            -H "Authorization: Bearer $INFISICAL_ACCESS_TOKEN") || {
+            echo "::error::Failed to fetch secret $key from Infisical"
+            failed=1
+            continue
+          }
+          VALUE=$(printf '%s' "$response" | jq -r '.secret.secretValue // empty')
           if [ -z "$VALUE" ] || [ "$VALUE" = "null" ]; then
-            echo "Warning: Secret $key not found"
+            echo "::error::Secret $key not found in environment $ENVIRONMENT"
+            failed=1
             continue
           fi
-
           echo "::add-mask::$VALUE"
-          # Mask before export: values written to GITHUB_ENV are NOT
-          # auto-masked by the runner, and the next step's `env:` block
-          # is echoed to the log in plaintext.
-          echo "::add-mask::$VALUE"
-          echo "$key=$VALUE" >> $GITHUB_ENV
+          {
+            echo "$key<<__INFISICAL_SECRET_EOF__"
+            printf '%s\n' "$VALUE"
+            echo "__INFISICAL_SECRET_EOF__"
+          } >> "$GITHUB_ENV"
           echo "Retrieved: $key"
         done
+        if [ "$failed" -ne 0 ]; then
+          echo "::error::One or more Infisical secrets could not be fetched"
+          exit 1
+        fi

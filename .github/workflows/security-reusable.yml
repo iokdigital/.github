@@ -5,8 +5,13 @@ name: Reusable Security Scan
 #   with:
 #     image-names: "alteryx2fabric-worker"   # comma-separated
 #     dockerfiles: "Dockerfile.worker"         # comma-separated, aligned
-#   secrets: inherit
-# For Go repos: image-names="<repo>-worker", dockerfiles="Dockerfile.worker"
+# Secrets needed: GITLEAKS_LICENSE (optional), CROSS_REPO_READ_TOKEN (optional,
+# only for private module fetches during docker build).
+#
+# Findings are always written to the job summary and uploaded as artifacts.
+# SARIF upload only runs on public repos (private repos need paid GitHub Code
+# Security). Set the repository/org variable SECURITY_ENFORCE=true to make
+# scanner findings fail the job; default is report-only.
 
 on:
   workflow_call:
@@ -46,6 +51,7 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
@@ -55,10 +61,8 @@ jobs:
 
       - name: Run OSV-Scanner
         uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36  # v2.7.0
-        continue-on-error: true
+        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
-          # osv-scanner v2: --sbom-sources was removed and --output is
-          # deprecated in favour of --output-file.
           scan-args: |-
             -r
             --format=sarif
@@ -67,7 +71,7 @@ jobs:
 
       - name: Upload OSV-Scanner results
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-        if: always()
+        if: always() && github.event.repository.visibility == 'public'
         continue-on-error: true
         with:
           sarif_file: osv-results.sarif
@@ -82,6 +86,32 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+      - name: Write OSV summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, os
+          print("### OSV-Scanner")
+          if not os.path.exists("osv-results.sarif"):
+              print("No SARIF produced.")
+          else:
+              try:
+                  d = json.load(open("osv-results.sarif"))
+              except Exception as e:
+                  print(f"Could not parse SARIF: {e}")
+              else:
+                  ids = collections.Counter()
+                  for run in d.get("runs", []):
+                      for res in run.get("results", []):
+                          ids[(res.get("ruleId") or "unknown").split(".")[-1]] += 1
+                  total = sum(ids.values())
+                  print(f"Findings: {total}")
+                  for k, v in ids.most_common(20):
+                      print(f"- {k}: {v}")
+          print("Report: `osv-scanner-report` artifact.")
+          PY
+
   govulncheck:
     name: Go Vulnerability Check
     runs-on: ubuntu-latest
@@ -92,6 +122,7 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
@@ -100,18 +131,58 @@ jobs:
           cache: true
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
       - name: Run govulncheck
+        shell: bash
         run: |
-          echo "Running govulncheck on pure Go packages..."
-          CGO_ENABLED=0 govulncheck -json ./cmd/... ./pkg/... 2>&1 | tee govulncheck-results.json || {
-            echo "Falling back to cmd packages only..."
-            CGO_ENABLED=0 govulncheck -json ./cmd/... > govulncheck-results.json 2>&1 || true
-          }
+          set +e
+          CGO_ENABLED=0 govulncheck -json ./cmd/... ./pkg/... > govulncheck-results.json 2>&1
+          rc=$?
+          if [ $rc -ne 0 ] && ! grep -q '"finding"' govulncheck-results.json; then
+            CGO_ENABLED=0 govulncheck -json ./cmd/... > govulncheck-results.json 2>&1
+            rc=$?
+          fi
+          set -e
           if [ ! -s govulncheck-results.json ]; then
             echo '{"type":"govulncheck","skipped":"CGO packages require system libraries"}' > govulncheck-results.json
           fi
+          echo "govulncheck exit code: $rc"
+          if [ "${SECURITY_ENFORCE:-false}" = "true" ] && grep -q '"finding"' govulncheck-results.json; then
+            echo "::error::govulncheck reported findings and SECURITY_ENFORCE=true"
+            exit 1
+          fi
+        env:
+          SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+
+      - name: Write govulncheck summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          print("### govulncheck")
+          path = "govulncheck-results.json"
+          if not os.path.exists(path):
+              print("No output produced.")
+          else:
+              found = set()
+              for line in open(path, errors="replace"):
+                  line = line.strip()
+                  if not line.startswith("{"):
+                      continue
+                  try:
+                      obj = json.loads(line)
+                  except Exception:
+                      continue
+                  f = obj.get("finding")
+                  if isinstance(f, dict):
+                      found.add((f.get("osv") or "?", (f.get("fixed_version") or "no fix")))
+              print(f"Vulnerabilities found: {len(found)}")
+              for osv_id, fixed in sorted(found):
+                  print(f"- {osv_id} (fix: {fixed})")
+          print("Report: `govulncheck-report` artifact.")
+          PY
 
       - name: Upload govulncheck results
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
@@ -120,6 +191,7 @@ jobs:
           name: govulncheck-report
           path: govulncheck-results.json
           retention-days: 30
+          if-no-files-found: ignore
 
   grype-scan:
     name: Grype Scan
@@ -132,32 +204,35 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
+          persist-credentials: false
 
       - name: Build Docker image
         run: docker build -f ${{ inputs.dockerfiles }} -t ${{ inputs.image-names }}:test .
         continue-on-error: true
+        env:
+          CROSS_REPO_READ_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
 
       - name: Grype filesystem scan
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
-        continue-on-error: true
+        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
           path: ./
-          fail-build: false
+          fail-build: true
           output-format: sarif
           output-file: grype-fs-results.sarif
 
       - name: Grype image scan
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
-        continue-on-error: true
+        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
           image: "${{ inputs.image-names }}:test"
-          fail-build: false
+          fail-build: true
           output-format: sarif
           output-file: grype-image-results.sarif
 
       - name: Upload Grype filesystem results
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-        if: always()
+        if: always() && github.event.repository.visibility == 'public'
         continue-on-error: true
         with:
           sarif_file: grype-fs-results.sarif
@@ -165,11 +240,46 @@ jobs:
 
       - name: Upload Grype image results
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-        if: always()
+        if: always() && github.event.repository.visibility == 'public'
         continue-on-error: true
         with:
           sarif_file: grype-image-results.sarif
           category: 'grype-image'
+
+      - name: Upload Grype artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: grype-reports
+          path: |
+            grype-fs-results.sarif
+            grype-image-results.sarif
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write Grype summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          print("### Grype")
+          for path in ("grype-fs-results.sarif", "grype-image-results.sarif"):
+              if not os.path.exists(path):
+                  print(f"- {path}: not produced")
+                  continue
+              try:
+                  d = json.load(open(path))
+                  counts = []
+                  for run in d.get("runs", []):
+                      for res in run.get("results", []):
+                          rule = res.get("ruleId") or "?"
+                          counts.append(rule)
+                  print(f"- {path}: {len(counts)} findings")
+              except Exception as e:
+                  print(f"- {path}: parse error {e}")
+          print("Report: `grype-reports` artifact.")
+          PY
 
   gosec:
     name: Go Security Checker
@@ -181,6 +291,7 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
@@ -190,16 +301,51 @@ jobs:
 
       - name: Run Gosec
         uses: securego/gosec@deb54465fea23d19a77f037e11e6589021f8501d  # v2.29.0
+        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
         with:
-          args: '-no-fail -fmt sarif -out gosec-results.sarif ./...'
+          args: '-fmt sarif -out gosec-results.sarif ./...'
 
       - name: Upload Gosec results
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-        if: always()
+        if: always() && github.event.repository.visibility == 'public'
         continue-on-error: true
         with:
           sarif_file: gosec-results.sarif
           category: 'gosec'
+
+      - name: Upload Gosec artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: gosec-report
+          path: gosec-results.sarif
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write Gosec summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, os
+          print("### gosec")
+          path = "gosec-results.sarif"
+          if not os.path.exists(path):
+              print("No SARIF produced.")
+          else:
+              try:
+                  d = json.load(open(path))
+                  c = collections.Counter()
+                  for run in d.get("runs", []):
+                      for res in run.get("results", []):
+                          c[(res.get("ruleId") or "?").split(".")[-1]] += 1
+                  print(f"Findings: {sum(c.values())}")
+                  for k, v in c.most_common(20):
+                      print(f"- {k}: {v}")
+              except Exception as e:
+                  print(f"parse error: {e}")
+          print("Report: `gosec-report` artifact.")
+          PY
 
   gitleaks:
     name: Secret Scanning
@@ -212,6 +358,7 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run Gitleaks
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
@@ -219,7 +366,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
-        continue-on-error: true
+        continue-on-error: ${{ vars.SECURITY_ENFORCE != 'true' }}
 
       - name: Upload Gitleaks report artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
@@ -229,3 +376,28 @@ jobs:
           path: results.sarif
           retention-days: 30
           if-no-files-found: ignore
+
+      - name: Write Gitleaks summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, os
+          print("### Gitleaks")
+          path = "results.sarif"
+          if not os.path.exists(path):
+              print("No SARIF produced.")
+          else:
+              try:
+                  d = json.load(open(path))
+                  c = collections.Counter()
+                  for run in d.get("runs", []):
+                      for res in run.get("results", []):
+                          c[res.get("ruleId") or "?"] += 1
+                  print(f"Leaks: {sum(c.values())}")
+                  for k, v in c.most_common(20):
+                      print(f"- {k}: {v}")
+              except Exception as e:
+                  print(f"parse error: {e}")
+          print("Report: `gitleaks-report` artifact.")
+          PY
