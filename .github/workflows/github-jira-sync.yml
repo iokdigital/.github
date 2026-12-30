@@ -55,7 +55,7 @@ jobs:
         sparse-checkout-cone-mode: false
 
     - name: Fetch Jira credentials from Infisical
-      uses: iokdigital/.github/.github/actions/infisical-secrets@29779132f45999c0e9bc188258eed2419b047a41
+      uses: iokdigital/.github/.github/actions/infisical-secrets@ec480d12731f613ad25c72f1ba517e84cd925b2a
       with:
         client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
         client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
