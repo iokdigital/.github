@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ""
+      go-module:
+        description: "Set false for non-Go repos to skip Go setup/govulncheck/gosec"
+        required: false
+        type: boolean
+        default: true
     secrets:
       GITLEAKS_LICENSE:
         description: "Gitleaks license key for secret scanning"
@@ -69,6 +74,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        if: inputs.go-module
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: 'go.mod'
@@ -131,6 +137,7 @@ jobs:
     name: Go Vulnerability Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    if: inputs.go-module
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -470,6 +477,7 @@ jobs:
     name: Go Security Checker
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    if: inputs.go-module
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
