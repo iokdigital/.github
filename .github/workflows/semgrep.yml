@@ -1,7 +1,20 @@
 name: Semgrep SAST
 
+# Reusable Semgrep SAST workflow.
+# On pull_request events it scans only findings new relative to the merge-base
+# with the base branch (--baseline-commit). On push/schedule it scans
+# everything. Findings are always written to the job summary and uploaded as
+# an artifact. Set repository/org variable SECURITY_ENFORCE=true to make
+# findings fail the check (--error); default is report-only.
+
 on:
   workflow_call:
+    inputs:
+      rules:
+        description: "Space-separated Semgrep configs/rule sets"
+        required: false
+        type: string
+        default: "p/default p/golang p/docker p/owasp-top-ten"
 
 permissions:
   contents: read
@@ -14,22 +27,42 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:
-      image: semgrep/semgrep
+      image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     steps:
       - name: Checkout caller code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Run Semgrep
         id: semgrep
         shell: bash
         run: |
           set +e
-          semgrep ci --sarif --output=semgrep-results.sarif
+          CONFIG_ARGS=""
+          for r in ${SEMGREP_RULES}; do
+            CONFIG_ARGS="$CONFIG_ARGS --config $r"
+          done
+          ARGS="--sarif --output=semgrep-results.sarif --metrics=off"
+          BASELINE=""
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            BASE=$(git merge-base "${PR_BASE_SHA}" HEAD 2>/dev/null || true)
+            if [ -n "$BASE" ]; then
+              BASELINE="$BASE"
+              ARGS="$ARGS --baseline-commit=$BASE"
+            fi
+          fi
+          if [ "${SECURITY_ENFORCE}" = "true" ]; then
+            ARGS="$ARGS --error"
+          fi
+          # shellcheck disable=SC2086
+          semgrep scan $CONFIG_ARGS $ARGS ./
           rc=$?
           set -e
+          echo "baseline=${BASELINE:-none}" >> "$GITHUB_OUTPUT"
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
           "$PY" - <<'PY' >> "$GITHUB_STEP_SUMMARY"
@@ -58,19 +91,21 @@ jobs:
           print()
           print("Full report: `semgrep-report` workflow artifact.")
           PY
-          echo "Semgrep exit code: $rc"
+          echo "Semgrep exit code: $rc (baseline: ${BASELINE:-none})"
           if [ "${SECURITY_ENFORCE:-false}" = "true" ] && [ "$rc" -ne 0 ]; then
             echo "::error::Semgrep reported findings and SECURITY_ENFORCE=true"
             exit "$rc"
           fi
           echo "Findings are non-blocking by default. Set the repository or org variable SECURITY_ENFORCE=true to gate merges."
         env:
-          SEMGREP_RULES: p/default p/golang p/docker p/owasp-top-ten
+          SEMGREP_RULES: ${{ inputs.rules }}
           SECURITY_ENFORCE: ${{ vars.SECURITY_ENFORCE }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
       - name: Upload Semgrep results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-        if: always()
+        if: always() && github.event.repository.visibility == 'public'
         continue-on-error: true
         with:
           sarif_file: semgrep-results.sarif
@@ -79,8 +114,8 @@ jobs:
       - name: Upload Semgrep artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         if: always()
-        continue-on-error: true
         with:
           name: semgrep-report
           path: semgrep-results.sarif
           retention-days: 30
+          if-no-files-found: ignore
